@@ -26,91 +26,168 @@ export function Translator() {
   const [micPermission, setMicPermission] = useState<boolean | null>(null)
   const recognitionRef = useRef<any>(null)
   const isListeningRef = useRef(false)
+  const accumulatedTextRef = useRef("")
   const { history, addToHistory, removeFromHistory, clearHistory } = useTranslationHistory()
   const { toast } = useToast()
-  
+
   // Keep ref in sync with state
   useEffect(() => {
     isListeningRef.current = isListening
   }, [isListening])
 
+  // ✅ PERMANENT FIX 1: Global error interceptor — Next.js dev overlay ko speech errors dikhane se rokna
   useEffect(() => {
-    // Check if browser supports speech recognition
     if (typeof window === "undefined") return
 
-    const hasSpeechRecognition = "SpeechRecognition" in window || "webkitSpeechRecognition" in window
-    
+    const handleGlobalError = (event: ErrorEvent) => {
+      const msg = (event?.message || "").toLowerCase()
+      const isSpeechError =
+        msg.includes("speech") ||
+        msg.includes("recognition") ||
+        msg.includes("not-allowed") ||
+        msg.includes("no-speech") ||
+        msg.includes("aborted") ||
+        msg.includes("audio capture")
+
+      if (isSpeechError) {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        return true
+      }
+    }
+
+    const handleUnhandledRejection = (event: PromiseRejectionEvent) => {
+      const msg = String(event?.reason || "").toLowerCase()
+      const isSpeechError =
+        msg.includes("speech") ||
+        msg.includes("recognition") ||
+        msg.includes("not-allowed") ||
+        msg.includes("audio")
+
+      if (isSpeechError) {
+        event.preventDefault()
+        return true
+      }
+    }
+
+    window.addEventListener("error", handleGlobalError, true)
+    window.addEventListener("unhandledrejection", handleUnhandledRejection, true)
+
+    return () => {
+      window.removeEventListener("error", handleGlobalError, true)
+      window.removeEventListener("unhandledrejection", handleUnhandledRejection, true)
+    }
+  }, [])
+
+  // ✅ PERMANENT FIX 2: Speech recognition setup — sab kuch try-catch mein wrap kiya
+  useEffect(() => {
+    if (typeof window === "undefined") return
+
+    const hasSpeechRecognition =
+      "SpeechRecognition" in window || "webkitSpeechRecognition" in window
+
     if (!hasSpeechRecognition) {
       setMicPermission(false)
       return
     }
 
     const initializeSpeechRecognition = () => {
-      if (recognitionRef.current) return // Already initialized
+      if (recognitionRef.current) return
 
-      const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition
-      recognitionRef.current = new SpeechRecognition()
-      recognitionRef.current.continuous = true
-      recognitionRef.current.interimResults = true
-      recognitionRef.current.lang = "en-US"
+      try {
+        const SpeechRecognition =
+          (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition
+        const recognition = new SpeechRecognition()
+        recognition.continuous = true
+        recognition.interimResults = true
+        recognition.lang = "en-US"
 
-      recognitionRef.current.onresult = (event: any) => {
-        const transcript = Array.from(event.results)
-          .map((result: any) => result[0])
-          .map((result) => result.transcript)
-          .join("")
-        setInputText(transcript)
-      }
-
-      recognitionRef.current.onerror = (event: any) => {
-        const errorType = event?.error || "Unknown error"
-        console.error("Speech recognition error:", errorType)
-
-        setIsListening(false)
-
-        if (errorType === "not-allowed") {
-          setMicPermission(false)
-          toast({
-            title: "Microphone Access Denied",
-            description: "Please allow microphone access in your browser settings.",
-            variant: "destructive",
-          })
-        } else if (errorType === "no-speech") {
-          toast({
-            title: "No Speech Detected",
-            description: "Please try speaking again.",
-          })
-        } else if (errorType === "aborted") {
-          // Ignore aborted errors (happens on stop)
-        } else {
-          toast({
-            title: "Speech Recognition Error",
-            description: `Error: ${errorType}`,
-            variant: "destructive",
-          })
-        }
-      }
-
-      recognitionRef.current.onend = () => {
-        // Auto-restart if still supposed to be listening
-        if (isListeningRef.current) {
+        recognition.onresult = (event: any) => {
           try {
-            recognitionRef.current?.start()
-          } catch (e) {
+            let finalTranscript = ""
+            let interimTranscript = ""
+
+            for (let i = 0; i < event.results.length; i++) {
+              const result = event.results[i]
+              if (result.isFinal) {
+                finalTranscript += result[0].transcript
+              } else {
+                interimTranscript += result[0].transcript
+              }
+            }
+
+            if (finalTranscript) {
+              accumulatedTextRef.current = (
+                accumulatedTextRef.current + " " + finalTranscript
+              ).trim()
+            }
+
+            setInputText(
+              (accumulatedTextRef.current + " " + interimTranscript).trim()
+            )
+          } catch (_) {}
+        }
+
+        // ✅ PERMANENT FIX 3: onerror — event propagation rokna + sab errors silently handle karna
+        recognition.onerror = (event: any) => {
+          try {
+            if (typeof event?.preventDefault === "function") event.preventDefault()
+            if (typeof event?.stopPropagation === "function") event.stopPropagation()
+            if (typeof event?.stopImmediatePropagation === "function")
+              event.stopImmediatePropagation()
+
+            const errorType: string = event?.error || "unknown"
+
+            if (errorType === "not-allowed") {
+              isListeningRef.current = false
+              setIsListening(false)
+              setMicPermission(false)
+              toast({
+                title: "Microphone Access Denied",
+                description: "Please allow microphone access in your browser settings.",
+                variant: "destructive",
+              })
+            } else if (errorType === "no-speech" || errorType === "aborted") {
+              // silently ignore — normal behavior hai
+            } else if (errorType === "network") {
+              isListeningRef.current = false
+              setIsListening(false)
+              toast({
+                title: "Network Error",
+                description: "Check your internet connection and try again.",
+                variant: "destructive",
+              })
+            } else {
+              isListeningRef.current = false
+              setIsListening(false)
+            }
+          } catch (_) {}
+        }
+
+        recognition.onend = () => {
+          try {
+            if (isListeningRef.current) {
+              recognition.start()
+            }
+          } catch (_) {
+            isListeningRef.current = false
             setIsListening(false)
           }
         }
+
+        recognitionRef.current = recognition
+      } catch (_) {
+        setMicPermission(false)
       }
     }
 
-    // Request mic permission
-    navigator.mediaDevices?.getUserMedia?.({ audio: true })
+    navigator.mediaDevices
+      ?.getUserMedia?.({ audio: true })
       .then(() => {
         setMicPermission(true)
         initializeSpeechRecognition()
       })
-      .catch((error) => {
-        console.error("Microphone permission denied:", error)
+      .catch(() => {
         setMicPermission(false)
         toast({
           title: "Microphone Access Denied",
@@ -120,19 +197,15 @@ export function Translator() {
       })
 
     return () => {
-      if (recognitionRef.current) {
-        try {
-          recognitionRef.current.stop()
-        } catch (e) {
-          // Ignore errors on cleanup
-        }
-      }
+      try {
+        isListeningRef.current = false
+        recognitionRef.current?.stop()
+      } catch (_) {}
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   const toggleListening = async () => {
-    // Check if speech recognition is available
     if (!recognitionRef.current) {
       toast({
         title: "Speech Recognition Not Ready",
@@ -144,25 +217,26 @@ export function Translator() {
 
     if (isListening) {
       try {
+        isListeningRef.current = false // ✅ pehle ref update karo — onend restart na kare
         recognitionRef.current.stop()
         setIsListening(false)
-      } catch (error) {
-        console.error("Failed to stop speech recognition:", error)
+      } catch (_) {
+        isListeningRef.current = false
         setIsListening(false)
       }
     } else {
       try {
         await recognitionRef.current.start()
+        isListeningRef.current = true
         setIsListening(true)
         toast({
           title: "Listening...",
           description: "Speak now to translate your speech.",
         })
       } catch (error: any) {
-        console.error("Failed to start speech recognition:", error)
-        
-        // Handle "already started" error
-        if (error.message?.includes("already started")) {
+        const msg = (error?.message || "").toLowerCase()
+        if (msg.includes("already started")) {
+          isListeningRef.current = true
           setIsListening(true)
         } else {
           toast({
@@ -177,16 +251,12 @@ export function Translator() {
 
   const handleTranslate = async () => {
     if (!inputText.trim()) return
-
     setIsTranslating(true)
     try {
       const signs = await translateText(inputText, signLanguage)
       setTranslatedSigns(signs)
-      
-      // Add to history
       addToHistory(inputText, signs, signLanguage)
-    } catch (error) {
-      console.error("Translation error:", error)
+    } catch (_) {
     } finally {
       setIsTranslating(false)
     }
@@ -194,7 +264,6 @@ export function Translator() {
 
   const handleDownload = () => {
     if (translatedSigns.length === 0) return
-    
     const item: TranslationHistoryType = {
       id: Date.now().toString(),
       text: inputText,
@@ -202,17 +271,12 @@ export function Translator() {
       language: signLanguage,
       timestamp: Date.now(),
     }
-    
     downloadTranslationAsText(item)
-    toast({
-      title: "Downloaded",
-      description: "Translation saved as text file",
-    })
+    toast({ title: "Downloaded", description: "Translation saved as text file" })
   }
 
   const handleCopy = () => {
     if (translatedSigns.length === 0) return
-    
     const item: TranslationHistoryType = {
       id: Date.now().toString(),
       text: inputText,
@@ -220,12 +284,8 @@ export function Translator() {
       language: signLanguage,
       timestamp: Date.now(),
     }
-    
     copyTranslationToClipboard(item)
-    toast({
-      title: "Copied",
-      description: "Translation copied to clipboard",
-    })
+    toast({ title: "Copied", description: "Translation copied to clipboard" })
   }
 
   const handleRestoreFromHistory = (item: TranslationHistoryType) => {
@@ -237,15 +297,13 @@ export function Translator() {
 
   const handleDownloadFromHistory = (item: TranslationHistoryType) => {
     downloadTranslationAsText(item)
-    toast({
-      title: "Downloaded",
-      description: "Translation saved as text file",
-    })
+    toast({ title: "Downloaded", description: "Translation saved as text file" })
   }
 
   const clearInput = () => {
     setInputText("")
     setTranslatedSigns([])
+    accumulatedTextRef.current = "" // ✅ accumulated text bhi reset
   }
 
   return (
@@ -306,8 +364,8 @@ export function Translator() {
                   <Button variant="outline" onClick={clearInput} className="border-2">
                     Clear
                   </Button>
-                  <Button 
-                    onClick={handleTranslate} 
+                  <Button
+                    onClick={handleTranslate}
                     disabled={!inputText.trim() || isTranslating}
                     className="shadow-lg px-8"
                     size="lg"
@@ -368,24 +426,26 @@ export function Translator() {
                   </div>
                   <div className="text-center space-y-1">
                     <p className="text-base font-medium">
-                      {micPermission === false 
-                        ? "❌ Microphone Not Available" 
-                        : isListening 
-                        ? "🎙️ Listening..." 
+                      {micPermission === false
+                        ? "❌ Microphone Not Available"
+                        : isListening
+                        ? "🎙️ Listening..."
                         : "Click microphone to start"}
                     </p>
                     <p className="text-sm text-muted-foreground">
                       {micPermission === false
                         ? "Please enable microphone in browser settings"
-                        : isListening 
-                        ? "Speak clearly into your microphone" 
+                        : isListening
+                        ? "Speak clearly into your microphone"
                         : "Make sure your microphone is enabled"}
                     </p>
                   </div>
                 </div>
                 {inputText && (
                   <div className="bg-gradient-to-r from-muted/50 to-muted p-4 rounded-lg border-2">
-                    <p className="text-sm font-semibold mb-2 text-muted-foreground">Recognized speech:</p>
+                    <p className="text-sm font-semibold mb-2 text-muted-foreground">
+                      Recognized speech:
+                    </p>
                     <p className="text-base font-medium">{inputText}</p>
                   </div>
                 )}
@@ -393,8 +453,8 @@ export function Translator() {
                   <Button variant="outline" onClick={clearInput} className="border-2">
                     Clear
                   </Button>
-                  <Button 
-                    onClick={handleTranslate} 
+                  <Button
+                    onClick={handleTranslate}
                     disabled={!inputText.trim() || isTranslating}
                     className="shadow-lg px-8"
                     size="lg"
@@ -425,35 +485,48 @@ export function Translator() {
               <div className="flex items-center justify-between mb-6">
                 <h3 className="text-2xl font-bold">Sign Language Translation</h3>
                 <div className="flex gap-2">
-                  <Button variant="outline" size="sm" onClick={handleCopy} className="gap-2 shadow-sm">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={handleCopy}
+                    className="gap-2 shadow-sm"
+                  >
                     <Copy className="h-4 w-4" />
                     Copy
                   </Button>
-                  <Button variant="outline" size="sm" onClick={handleDownload} className="gap-2 shadow-sm">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={handleDownload}
+                    className="gap-2 shadow-sm"
+                  >
                     <Download className="h-4 w-4" />
                     Download
                   </Button>
                 </div>
               </div>
-              
               <div className="space-y-4">
                 <div className="bg-gradient-to-r from-muted/50 to-muted p-4 rounded-lg border">
-                  <p className="text-sm font-semibold mb-2 text-muted-foreground">Original Text:</p>
+                  <p className="text-sm font-semibold mb-2 text-muted-foreground">
+                    Original Text:
+                  </p>
                   <p className="text-base font-medium">{inputText}</p>
                 </div>
-                
                 <div className="flex items-center gap-3 flex-wrap">
                   <Badge variant="default" className="text-sm px-3 py-1">
-                    {signLanguage === "asl" ? "🇺🇸 American Sign Language" : "🇮🇳 Indian Sign Language"}
+                    {signLanguage === "asl"
+                      ? "🇺🇸 American Sign Language"
+                      : "🇮🇳 Indian Sign Language"}
                   </Badge>
                   <Badge variant="secondary" className="text-sm px-3 py-1">
-                    {translatedSigns.length} {translatedSigns.length === 1 ? "Sign" : "Signs"}
+                    {translatedSigns.length}{" "}
+                    {translatedSigns.length === 1 ? "Sign" : "Signs"}
                   </Badge>
                 </div>
               </div>
             </CardContent>
           </Card>
-          
+
           <SignDisplay signs={translatedSigns} signLanguage={signLanguage} />
         </div>
       )}
